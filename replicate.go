@@ -71,11 +71,17 @@ type side struct {
 type replicator struct {
 	cacheLock *os.File
 	cacheDir  string
-	source    side
-	target    side
-	ctx       context.Context
-	timeout   time.Duration
-	dryRun    bool
+	// targetID keys the destination lock and the asset journal by repository
+	// identity; run() sets it from preflight, direct callers leave it 0.
+	targetID int64
+	// journal is the destination journal syncReleases opened for the whole
+	// release sync; syncAssets reuses it instead of locking it a second time.
+	journal *assetJournal
+	source  side
+	target  side
+	ctx     context.Context
+	timeout time.Duration
+	dryRun  bool
 }
 
 // components selects what a run replicates; releases need refs because
@@ -133,10 +139,16 @@ type plan struct {
 	sourceReleases []release
 	targetReleases []release
 	latest         string
+	targetID       int64
+	targetFullName string
 }
 
 var repoPart = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 var nextLink = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
+
+// errOffHostLink reports a pagination link that would steer the authenticated
+// GET away from GitHub.
+var errOffHostLink = errors.New("pagination next link points off github.com")
 
 // gitRemote is the URL the bare clone and its destination remote use.
 var gitRemote = func(ownerRepo string) string { return "https://github.com/" + ownerRepo + ".git" }
@@ -197,6 +209,25 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	// One destination lock for the whole run, keyed by repository ID so every
+	// spelling of the target serializes. Preflight is read-only, so the lock is
+	// taken before the first write; r.cacheLock then travels to every git child
+	// so an orphaned push keeps holding the destination lock until it exits.
+	cacheDir, err := os.UserCacheDir()
+	if err != nil {
+		return fmt.Errorf("locate cache directory: %w", err)
+	}
+	r.cacheDir = cacheDir
+	r.targetID = p.targetID
+	if err := os.MkdirAll(filepath.Join(cacheDir, "gh-replicate", "git-v1"), 0700); err != nil {
+		return fmt.Errorf("create cache directory: %w", err)
+	}
+	lock, err := lockCache(destinationLockPath(cacheDir, p.targetID))
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	r.cacheLock = lock
 	if comp.refs {
 		if err := r.syncGit(source, target); err != nil {
 			return err
@@ -341,7 +372,14 @@ func (r *replicator) disableActions(target string) (disabled bool) {
 // enableActions undoes disableActions when the push fails, so a rejected push
 // does not leave the destination's workflows off.
 func (r *replicator) enableActions(target string) {
-	if err := r.call(r.target, "PUT", "repos/"+target+"/actions/permissions", jsonBody(map[string]bool{"enabled": true}), nil); err != nil {
+	// A SIGTERM or Ctrl-C cancels r.ctx while the push fails, and the restore
+	// must not ride that context or it would always fail; dry runs still skip
+	// the write because the clone keeps r.dryRun.
+	clone := *r
+	ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
+	defer cancel()
+	clone.ctx = ctx
+	if err := clone.call(r.target, "PUT", "repos/"+target+"/actions/permissions", jsonBody(map[string]bool{"enabled": true}), nil); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: GitHub Actions were disabled in %s and could not be re-enabled (%v). Re-enable them in Settings > Actions > General > Actions permissions.\n", target, err)
 		return
 	}
@@ -358,7 +396,8 @@ func (r *replicator) preflight(source, target string) (*plan, error) {
 	// source and force-push onto it.
 	var src, dst struct {
 		repository
-		ID int64 `json:"id"`
+		ID       int64  `json:"id"`
+		FullName string `json:"full_name"`
 	}
 	if err := r.call(r.source, "GET", "repos/"+source, nil, &src); err != nil {
 		return nil, err
@@ -373,6 +412,11 @@ func (r *replicator) preflight(source, target string) (*plan, error) {
 		return nil, fmt.Errorf("%s and %s are the same repository (id %d); a renamed repository redirects to its new name, so replicating would overwrite the source", source, target, src.ID)
 	}
 	p.repository = src.repository
+	p.targetID = dst.ID
+	// The canonical full_name is a legacy journal key spelling: a previous
+	// version keyed journals by the typed target, and the typed casing may not
+	// match GitHub's.
+	p.targetFullName = dst.FullName
 	var srcTopics, dstTopics struct {
 		Names []string `json:"names"`
 	}
@@ -431,28 +475,11 @@ func validRepo(s string) bool {
 }
 
 func (r *replicator) syncGit(source, target string) error {
-	cacheDir, err := os.UserCacheDir()
-	if err != nil {
-		return fmt.Errorf("locate cache directory: %w", err)
-	}
-	dir := filepath.Join(cacheDir, "gh-replicate", "git-v1")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("create cache directory: %w", err)
-	}
-	// The lock still lives at the source-keyed path so concurrent replications of
-	// the same source coordinate. The incremental cache itself is no longer used:
-	// the transfer runs in an ephemeral bare with isolated config, so a hostile
-	// or stale cache cannot steer the fetch, scan or push.
-	key := fmt.Sprintf("%x", sha256.Sum256([]byte(gitRemote(source))))
-	lock, err := lockCache(filepath.Join(dir, key+".git.lock"))
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	locked := *r
-	locked.cacheLock = lock
-	r = &locked
-
+	// The destination lock is taken in run() before any component runs, and
+	// r.cacheLock travels with every git child, so an orphaned push keeps the
+	// destination locked until the child exits. The incremental cache itself is
+	// no longer used: the transfer runs in an ephemeral bare with isolated
+	// config, so a hostile or stale cache cannot steer the fetch, scan or push.
 	initCtx, cancel := context.WithTimeout(r.ctx, r.timeout)
 	aux, err := newLFSAux(initCtx)
 	cancel()
@@ -559,6 +586,28 @@ func (r *replicator) syncLabels(target string, p *plan) error {
 }
 
 func (r *replicator) syncReleases(target string, p *plan) error {
+	// Open the destination journal once for the whole release sync, keyed by
+	// repository ID so every spelling of the target shares it; legacy
+	// name-keyed journals are adopted under the same lock.
+	journal, err := openJournal(r.cacheDir, p.targetID, target, strings.ToLower(target), p.targetFullName)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		r.journal = nil
+		journal.Close() // #nosec G104 -- deferred release of the journal lock; save() already synced every entry
+	}()
+	r.journal = journal
+	if !r.dryRun {
+		live := make(map[int64]bool, len(p.targetReleases))
+		for _, rel := range p.targetReleases {
+			live[rel.ID] = true
+		}
+		if err := journal.prune(live); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not prune stale journal entries: %v\n", err)
+		}
+	}
+
 	targetReleases, sourceReleases := p.targetReleases, p.sourceReleases
 	byTag := make(map[string]release, len(targetReleases))
 	for _, r := range targetReleases {
@@ -604,6 +653,10 @@ func (r *replicator) syncReleases(target string, p *plan) error {
 
 const stagedSuffix = ".gh-replicate-"
 
+// boundedStaging replaces the source name when the suffix would not fit; its
+// fixed length keeps every candidate within maxAssetName.
+const boundedStaging = "gh-replicate-"
+
 // maxAssetName is conservative: GitHub rejects overlong asset names without
 // documenting the exact limit, and a rejected staging name would repeat.
 const maxAssetName = 255
@@ -611,12 +664,20 @@ const maxAssetName = 255
 // stagedAssetName is random, never derived from content or a canonical name
 // alone: ownership comes from the journal entry written before the upload.
 func stagedAssetName(name string, existing map[string]asset) (string, error) {
+	// A legal name of up to maxAssetName bytes must still replicate: when the
+	// suffix would not fit, stage under the bounded name instead. The rename
+	// later publishes the original name either way.
+	bounded := len(name)+len(stagedSuffix)+hex.EncodedLen(4) > maxAssetName
 	for i := 0; i < 8; i++ {
 		var b [4]byte
 		if _, err := rand.Read(b[:]); err != nil {
 			return "", fmt.Errorf("generate staging name: %w", err)
 		}
-		candidate := name + stagedSuffix + hex.EncodeToString(b[:])
+		h := hex.EncodeToString(b[:])
+		candidate := name + stagedSuffix + h
+		if bounded {
+			candidate = boundedStaging + h
+		}
 		// A free name before the upload is part of the ownership proof: a
 		// conflict on a name that was already taken is not our asset.
 		if _, taken := existing[candidate]; !taken {
@@ -624,6 +685,21 @@ func stagedAssetName(name string, existing map[string]asset) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("asset %s: no free staging name after 8 attempts", name)
+}
+
+// errStagedMismatch proves the staged bytes differ from the freshly downloaded
+// source. Any other verifyStaged failure is ambiguous — a read error or
+// missing data — and never justifies deleting anything.
+var errStagedMismatch = errors.New("staged copy does not match the source")
+
+// boundedStagedNameRE matches the fixed-length staging name used when the
+// suffix would not fit in maxAssetName.
+var boundedStagedNameRE = regexp.MustCompile(`\Agh-replicate-[0-9a-f]{8}\z`)
+
+// looksStaged reports whether a destination asset name has the shape of a
+// staging copy this tool creates.
+func looksStaged(name string) bool {
+	return strings.Contains(name, stagedSuffix) || boundedStagedNameRE.MatchString(name)
 }
 
 func (r *replicator) syncAssets(target string, src, dst release) error {
@@ -634,17 +710,68 @@ func (r *replicator) syncAssets(target string, src, dst release) error {
 		known[a.ID] = true
 	}
 
-	var journal *assetJournal
+	journal := r.journal
+	owned := false
 	defer func() {
-		if journal != nil {
+		if owned {
 			journal.Close() // #nosec G104 -- deferred release of the journal lock at function exit; the closing error is not actionable and loses no journal data, which save() already synced
 		}
 	}()
+	// syncReleases passes its already-open journal so the same lock file is
+	// never locked twice in one process; direct callers open it here.
+	ensureJournal := func() error {
+		if journal != nil {
+			return nil
+		}
+		j, err := openJournal(r.cacheDir, r.targetID, target, strings.ToLower(target))
+		if err != nil {
+			return err
+		}
+		journal, owned = j, true
+		return nil
+	}
 
+	refreshed := false
 	for _, a := range src.Assets {
+		if !r.dryRun {
+			if err := ensureJournal(); err != nil {
+				return err
+			}
+		}
+		// The preflight snapshot may be stale: the first asset that it says
+		// needs work triggers one re-read of the release's assets, after which
+		// every decision uses the fresh data. An unchanged release never re-reads.
+		if !r.dryRun && !refreshed {
+			if cur, ok := existing[a.Name]; !(ok && sameAsset(a, cur)) {
+				fresh, err := r.listAssets(target, dst.ID)
+				if err != nil {
+					if isNotFound(err) {
+						return errors.New("release changed during replication; rerun")
+					}
+					return fmt.Errorf("re-read assets of release %d: %w", dst.ID, err)
+				}
+				existing = make(map[string]asset, len(fresh))
+				known = make(map[int64]bool, len(fresh))
+				for _, fa := range fresh {
+					existing[fa.Name] = fa
+					known[fa.ID] = true
+				}
+				refreshed = true
+				// A staged-looking leftover the journal does not claim is not
+				// provably ours: report it once and never touch it.
+				for _, fa := range fresh {
+					if looksStaged(fa.Name) && !journal.provenStaged(fa.Name) {
+						fmt.Fprintf(os.Stderr, "    Warning: staged-looking asset %q has no journal entry; leaving it untouched.\n", fa.Name)
+					}
+				}
+			}
+		}
 		current, exists := existing[a.Name]
 		if exists && sameAsset(a, current) {
 			fmt.Fprintf(os.Stderr, "    Asset %s unchanged.\n", a.Name)
+			if !r.dryRun {
+				r.retireStaged(target, dst.ID, a.Name, existing, journal)
+			}
 			continue
 		}
 		if r.dryRun {
@@ -680,13 +807,6 @@ func (r *replicator) syncAssets(target string, src, dst release) error {
 			if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 				return fmt.Errorf("rewind asset %s: %w", a.Name, err)
 			}
-			if journal == nil {
-				j, err := openJournal(r.cacheDir, target)
-				if err != nil {
-					return err
-				}
-				journal = j
-			}
 
 			// Stage the new bytes, verify them, then delete the previous asset and
 			// rename the staged one into place. GitHub has no atomic swap; this
@@ -704,10 +824,21 @@ func (r *replicator) syncAssets(target string, src, dst release) error {
 				}
 			}
 			if hasStaged {
-				// Never delete it here: after a failed rename it can be the only
-				// full copy, and a read error does not prove it is corrupt.
+				// Only proof deletes. A staged copy whose freshly fetched digest
+				// provably differs from the source is ours and obsolete, so it is
+				// replaced; anything else is ambiguous, so the asset is aborted
+				// with its journal entry — the only ownership proof — in place.
 				if err := r.verifyStaged(target, staged, digest); err != nil {
-					fmt.Fprintf(os.Stderr, "    Staged asset %q does not verify (%v); leaving it in place and staging again.\n", staged.Name, err)
+					if !errors.Is(err, errStagedMismatch) {
+						return fmt.Errorf("asset %s: staged copy %q could not be verified against the source (%w); it and its journal entry were left in place", a.Name, staged.Name, err)
+					}
+					fmt.Fprintf(os.Stderr, "    Staged asset %q has bytes that differ from the source; replacing it.\n", staged.Name)
+					if err := r.deleteAsset(target, staged); err != nil {
+						return fmt.Errorf("asset %s: the stale staged copy %q could not be removed; the journal still records it: %w", a.Name, staged.Name, err)
+					}
+					if err := journal.del(dst.ID, a.Name); err != nil {
+						fmt.Fprintf(os.Stderr, "Warning: staged asset %s was removed but its journal entry could not be cleared: %v\n", staged.Name, err)
+					}
 					hasStaged = false
 				}
 			}
@@ -756,13 +887,35 @@ func (r *replicator) syncAssets(target string, src, dst release) error {
 	return nil
 }
 
+// retireStaged collects a staged copy that the journal proves is ours once the
+// canonical asset carries the right bytes: there is nothing left for it to
+// protect, so it is removed and its entry cleared. Failures are warnings — the
+// entry stays (deleting it would orphan the asset) and the next run retries.
+func (r *replicator) retireStaged(target string, releaseID int64, name string, existing map[string]asset, journal *assetJournal) {
+	entry, ok := journal.get(releaseID, name)
+	if !ok {
+		return
+	}
+	if staged, found := existing[entry.Staged]; found {
+		if err := r.deleteAsset(target, staged); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: staged asset %q for %s is no longer needed but could not be removed: %v\n", staged.Name, name, err)
+			return
+		}
+		fmt.Fprintf(os.Stderr, "    Removed staged asset %q; the canonical copy is current.\n", staged.Name)
+	}
+	if err := journal.del(releaseID, name); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: staged asset %q for %s was collected but its journal entry could not be cleared: %v\n", entry.Staged, name, err)
+	}
+}
+
 // verifyStaged proves the staged bytes are the ones we meant to publish before
 // anything is deleted. Upload responses may omit the digest, so fall back to
-// downloading the asset.
+// downloading the asset. A digest that provably differs from the source is
+// wrapped in errStagedMismatch; every other failure is ambiguous.
 func (r *replicator) verifyStaged(target string, a asset, digest string) error {
 	if a.Digest != "" {
 		if a.Digest != digest {
-			return fmt.Errorf("staged asset %q has digest %s, want %s; the previous copy is kept", a.Name, a.Digest, digest)
+			return fmt.Errorf("%w: staged asset %q has digest %s, want %s; the previous copy is kept", errStagedMismatch, a.Name, a.Digest, digest)
 		}
 		return nil
 	}
@@ -774,7 +927,7 @@ func (r *replicator) verifyStaged(target string, a asset, digest string) error {
 		return fmt.Errorf("verify staged asset %q: %w", a.Name, err)
 	}
 	if got := fmt.Sprintf("sha256:%x", hash.Sum(nil)); got != digest {
-		return fmt.Errorf("staged asset %q has digest %s, want %s; the previous copy is kept", a.Name, got, digest)
+		return fmt.Errorf("%w: staged asset %q has digest %s, want %s; the previous copy is kept", errStagedMismatch, a.Name, got, digest)
 	}
 	return nil
 }
@@ -787,10 +940,16 @@ func (r *replicator) deleteAsset(target string, a asset) error {
 	return r.call(r.target, "DELETE", fmt.Sprintf("repos/%s/releases/assets/%d", target, a.ID), nil, nil)
 }
 
+// listAssets reads a release's current assets. syncAssets re-reads it once
+// when the preflight snapshot says a write is needed.
+func (r *replicator) listAssets(target string, releaseID int64) ([]asset, error) {
+	return getAll[asset](r, r.target, fmt.Sprintf("repos/%s/releases/%d/assets?per_page=100", target, releaseID))
+}
+
 // findAsset reads the release again to reconcile an upload whose outcome the
 // response did not settle.
 func (r *replicator) findAsset(target string, releaseID int64, name string) (asset, bool, error) {
-	assets, err := getAll[asset](r, r.target, fmt.Sprintf("repos/%s/releases/%d/assets?per_page=100", target, releaseID))
+	assets, err := r.listAssets(target, releaseID)
 	if err != nil {
 		return asset{}, false, err
 	}
@@ -912,7 +1071,20 @@ func getAll[T any](r *replicator, s side, path string) ([]T, error) {
 		if len(match) == 0 {
 			return all, nil
 		}
-		path = match[1]
+		next := match[1]
+		u, err := url.Parse(next)
+		if err != nil {
+			return nil, fmt.Errorf("pagination next link %q: %w", next, err)
+		}
+		// Relative paths stay on the current host; an absolute (or
+		// protocol-relative) URL must still be GitHub or the authenticated
+		// GET would be issued to a host we never intended to call.
+		if u.IsAbs() || u.Host != "" {
+			if u.Scheme != "https" || (u.Host != "github.com" && u.Host != "api.github.com") {
+				return nil, fmt.Errorf("%w: %q (scheme %q, host %q)", errOffHostLink, next, u.Scheme, u.Host)
+			}
+		}
+		path = next
 	}
 }
 
